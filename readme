@@ -1,0 +1,194 @@
+# GCPL RAG System — Embedding Model Benchmarking
+### GCPL BT AI Hackathon | Option B 
+
+A Retrieval-Augmented Generation (RAG) system built on real Godrej Consumer Products (GCPL) public documents, rigorously benchmarking two embedding models side-by-side.
+
+Core question: Does the choice of embedding model significantly impact retrieval quality on domain-specific financial documents?
+
+## What this system does
+
+1. Ingests and chunks 3 GCPL public documents (Annual Report 2024-25, Q2 & Q3 FY2026 Performance Updates)
+2. Embeds all chunks with two different models into separate ChromaDB collections
+3. Runs 10 test queries (with pre-written ground truth answers) against both collections
+4. Uses LLM-as-judge to score retrieval relevance, answer faithfulness and relevance — no hardcoded keywords
+5. Produces a side-by-side comparison table with P@3, MRR, faithfulness, relevance and latency
+
+Bonus features: query rewriting (closes vocabulary gap before embedding) + per-query latency tracking
+
+---
+
+## Models compared
+
+| | Model A | Model B |
+|--|--|--|
+| Name | `nomic-embed-text` | `mxbai-embed-large` |
+| Dimensions | 768 | 1024 |
+| Size | 274 MB | 670 MB |
+| Strength | Fast, general purpose | Top-ranked on MTEB retrieval benchmarks |
+
+## Project structure
+
+gcpl_rag_project/
+│
+├── gcpl_docs/          ← PUT YOUR GCPL PDFs HERE
+│   ├── GCPL-Annual-and-Integrated-Report-2024-25.pdf
+│   ├── GCPL_Investor_and_Analyst_Performance_Update_Q2FY2026.pdf
+│   └── GCPL_Investor_and_Analyst_Performance_Update_Q3FY2026.pdf
+│
+├── config.py           ← all settings (models, paths, chunk size) — edit here only
+├── ingest.py           ← Step 1: PDF → chunks → embeddings → ChromaDB
+├── evaluate_rag.py     ← Step 2: queries → retrieve → LLM judge → tables
+│
+├── requirements.txt
+├── README.md
+│
+└── chroma_db/          ← auto-created by ingest.py, do not edit
+```
+
+---
+
+## Setup
+
+### 1. Install Python dependencies
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Install Ollama and pull models
+Download Ollama from https://ollama.com, then:
+```bash
+ollama pull nomic-embed-text
+ollama pull mxbai-embed-large
+ollama pull llama3.1:8b
+```
+
+> If you are low on RAM, change `LLM_MODEL = "llama3.2"` in `config.py`
+
+### 3. Add GCPL documents
+Download from https://www.godrejcp.com/investors:
+- Annual & Integrated Report 2024-25
+- Q2 FY2026 Performance Update
+- Q3 FY2026 Performance Update
+
+Place all 3 PDFs in the `gcpl_docs/` folder.
+
+---
+
+## Running
+
+### Step 1 — Ingest
+```bash
+python ingest.py
+```
+- Parses all PDFs, skipping blank/image pages
+- Splits into 256-token chunks with 30-token overlap
+- Embeds every chunk with **both** models
+- Stores into two separate ChromaDB collections
+- Skips any collection that already exists (safe to resume after errors)
+
+Expected time: 25–40 minutes
+
+### Step 2 — Evaluate
+```bash
+python evaluate_rag.py
+```
+- Rewrites each query into keyword-rich retrieval form (LLM)
+- Runs 10 queries against both collections
+- LLM judges each retrieved chunk for relevance (true/false)
+- Generates answers grounded only in retrieved context
+- LLM scores each answer on faithfulness + relevance (1–5)
+- Prints 4 comparison tables + final summary
+
+Expected time: 45–90 minutes (depends on hardware)
+
+---
+
+## How evaluation works
+
+```
+Query (plain English)
+    │
+    ▼
+LLM rewrites to keyword-rich form  ← closes vocabulary gap
+    │
+    ├──► Embed with nomic → ChromaDB A → top-3 chunks
+    │         │
+    │         └──► LLM judges relevance (true/false per chunk)
+    │         └──► LLM generates answer from context
+    │         └──► LLM scores faithfulness + relevance (1–5)
+    │
+    └──► Embed with mxbai → ChromaDB B → same pipeline
+    │
+    ▼
+Side-by-side comparison table
+```
+
+**Why LLM-as-judge instead of keyword matching:**
+Keyword matching is brittle — "net sales" wouldn't match "revenue", "UVG" wouldn't match "volume growth". The LLM reads each chunk and understands semantic meaning. This is the current industry standard used in RAGAS and similar frameworks.
+
+### Metrics
+
+| Metric | Definition | Why it matters |
+|--------|-----------|----------------|
+| Precision@3 | Relevant chunks / 3 retrieved | Are the retrieved chunks useful? |
+| MRR | 1 / rank of first relevant chunk, averaged | Is the best chunk ranked first? |
+| Faithfulness | 1–5, LLM judged | Is every claim grounded in context? |
+| Relevance | 1–5, LLM judged | Does the answer address the question? |
+| Latency | ms per query | Cost vs quality tradeoff |
+
+---
+
+## Dataset
+
+| Document | Source | Pages | Queries |
+|----------|--------|-------|---------|
+| Annual & Integrated Report 2024-25 | godrejcp.com/investors | 571 | q02, q04, q07, q10 |
+| Q3 FY2026 Performance Update | godrejcp.com/investors | 23 | q01, q06, q09 |
+| Q2 FY2026 Performance Update | godrejcp.com/investors | 30 | q03, q05, q08 |
+
+Total: **1,794 chunks** at 256 tokens each
+
+Queries are deliberately interleaved across documents — no two consecutive queries from the same source — to properly test cross-document retrieval.
+
+---
+
+## Design decisions
+
+| Decision | Choice | Why | Alternatives considered |
+|----------|--------|-----|------------------------|
+| Comparison axis | Two embedding models | Cleanest controlled experiment — one variable | Chunking strategies, hybrid retrieval |
+| Chunk size | 256 tokens | mxbai-embed-large context window limit (512 crashed at batch 9/60) | 512 tokens (caused ResponseError) |
+| Vector store | ChromaDB | Local, metadata support, cosine similarity, no infra | FAISS (no metadata), Qdrant (Docker overhead) |
+| Chunking | RecursiveCharacterTextSplitter | Splits on paragraphs→sentences→words, preserves semantic units | Fixed character splits (cuts mid-sentence) |
+| LLM | llama3.1:8b via Ollama | Free, fully local, no API cost | GPT-3.5 (paid), Mistral 7B |
+| Relevance judging | LLM-as-judge | Semantic understanding, no manual annotation needed | Keyword matching (brittle), human annotation (slow) |
+| Query approach | Rewrite before embedding | Closes vocabulary gap between conversational questions and dense financial text | Embedding raw question directly |
+
+---
+
+## Known limitations
+
+1. **LLM-as-judge self-evaluation bias** — same llama3.1:8b generates and scores answers, may favour its own phrasing
+2. **No temporal awareness** — all chunks rank equally regardless of document date; system may return last year's revenue when a more recent figure exists
+3. **Financial tables lost in chunking** — table rows like "2,484  11%  7%" extract without column headers, losing meaning
+4. **Single-turn retrieval** — each query is independent; follow-up questions cannot reference previous answers
+5. **Embedding models not domain fine-tuned** — general-purpose models may not represent FMCG terms like "UVG", "EPR compliance", "normative band" well in vector space
+
+## Proposed improvements
+
+1. Use a separate, larger model (e.g. GPT-4) as judge to eliminate self-evaluation bias
+2. Store document date in ChromaDB metadata and apply recency-weighted scoring
+3. Use pdfplumber for table-aware chunking — prepend column headers to each row chunk
+4. Implement conversational RAG with chat history for multi-turn analyst workflows
+5. Fine-tune embedding models on FMCG/financial corpora or use FinBERT-based embeddings
+
+---
+
+## Tech stack
+
+- **Python 3.10+**
+- **Ollama** — local LLM + embedding inference
+- **ChromaDB** — vector store with cosine similarity
+- **LangChain** — RecursiveCharacterTextSplitter
+- **PyMuPDF** — PDF text extraction
+- **tabulate** — results table formatting
